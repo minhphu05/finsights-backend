@@ -7,6 +7,7 @@ metadata:
 data:
   JWT_ISSUER: {{ .Values.config.jwtIssuer | quote }}
   JWT_ACCESS_TTL: {{ .Values.config.jwtAccessTtl | quote }}
+  JWT_ADMIN_ACCESS_TTL: {{ .Values.config.jwtAdminAccessTtl | quote }}
   CORS_ALLOWED_ORIGINS: {{ .Values.config.corsAllowedOrigins | quote }}
   GOOGLE_OAUTH_CLIENT_ID: {{ .Values.config.googleOAuthClientId | quote }}
   MYSQL_TLS_CA_FILE: /etc/finsights/mysql-node-2/ca.pem
