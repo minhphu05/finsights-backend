@@ -31,6 +31,9 @@ func main() {
 	issuer := config.String("JWT_ISSUER", "finsights-auth")
 	ttl, err := config.Duration("JWT_ACCESS_TTL", 15*time.Minute)
 	must(err)
+	// Admins follow long jobs such as benchmarks, and their session is not renewed.
+	adminTTL, err := config.Duration("JWT_ADMIN_ACCESS_TTL", 2*time.Hour)
+	must(err)
 	maxOpen, err := config.Int("MYSQL_MAX_OPEN_CONNS", 5)
 	must(err)
 	maxIdle, err := config.Int("MYSQL_MAX_IDLE_CONNS", 2)
@@ -39,6 +42,7 @@ func main() {
 	must(err)
 	defer db.Close()
 	service := auth.New(db, []byte(key), issuer, ttl, config.String("GOOGLE_OAUTH_CLIENT_ID", ""))
+	service.SetAdminAccessTTL(adminTTL)
 	bootstrapUsername := config.String("ADMIN_BOOTSTRAP_USERNAME", "")
 	bootstrapPassword := config.String("ADMIN_BOOTSTRAP_PASSWORD", "")
 	if (bootstrapUsername == "") != (bootstrapPassword == "") {

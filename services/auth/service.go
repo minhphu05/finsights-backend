@@ -27,6 +27,7 @@ type Service struct {
 	jwtKey            []byte
 	jwtIssuer         string
 	accessTTL         time.Duration
+	adminAccessTTL    time.Duration
 	googleClientID    string
 	googleIDTokenAuth *security.GoogleIDTokenVerifier
 	dummyAdminHash    []byte
@@ -43,11 +44,15 @@ func New(db *sql.DB, jwtKey []byte, jwtIssuer string, accessTTL time.Duration, g
 	}
 	dummyAdminHash, _ := bcrypt.GenerateFromPassword([]byte("constant-time-placeholder-password"), bcrypt.DefaultCost)
 	return &Service{
-		db: db, jwtKey: jwtKey, jwtIssuer: jwtIssuer, accessTTL: accessTTL,
+		db: db, jwtKey: jwtKey, jwtIssuer: jwtIssuer, accessTTL: accessTTL, adminAccessTTL: accessTTL,
 		googleClientID: clientID, googleIDTokenAuth: security.NewGoogleIDTokenVerifier(),
 		dummyAdminHash: dummyAdminHash,
 	}
 }
+
+// SetAdminAccessTTL gives admin tokens their own lifetime; without it they last as long as
+// user tokens. Call it before serving.
+func (s *Service) SetAdminAccessTTL(ttl time.Duration) { s.adminAccessTTL = ttl }
 
 func (s *Service) Register(ctx context.Context, request *finsightsv1.RegisterRequest) (*finsightsv1.RegisterResponse, error) {
 	email := strings.ToLower(strings.TrimSpace(request.GetEmail()))
@@ -166,12 +171,16 @@ func (s *Service) AdminLogin(ctx context.Context, request *finsightsv1.AdminLogi
 		locked_until=NULL,last_login_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?`, adminID); err != nil {
 		return nil, status.Error(codes.Unavailable, "could not update admin login state")
 	}
-	token, expiresAt, err := security.SignAdmin(s.jwtKey, s.jwtIssuer, strconv.FormatInt(adminID, 10), username, s.accessTTL)
+	token, expiresAt, err := s.signAdminToken(adminID, username)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "could not issue admin access token")
 	}
 	return &finsightsv1.AdminLoginResponse{AdminId: strconv.FormatInt(adminID, 10), Username: username,
 		AccessToken: token, ExpiresAtUnixMs: expiresAt.UnixMilli()}, nil
+}
+
+func (s *Service) signAdminToken(adminID int64, username string) (string, time.Time, error) {
+	return security.SignAdmin(s.jwtKey, s.jwtIssuer, strconv.FormatInt(adminID, 10), username, s.adminAccessTTL)
 }
 
 func (s *Service) CreateAdmin(ctx context.Context, request *finsightsv1.CreateAdminRequest) (*finsightsv1.AdminRecord, error) {
