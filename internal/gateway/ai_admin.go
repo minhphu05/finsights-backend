@@ -18,8 +18,8 @@ var aiProviderID = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 // Ids of the AI service's evaluation runs, checked for the same reason.
 var aiEvalRunID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// registerAIAdmin exposes the AI service's key management, provider health and retrieval
-// benchmark to admins. The AI service has no authentication of its own: these routes must stay
+// registerAIAdmin exposes the AI service's key management, provider health and
+// benchmarks to admins. The AI service has no authentication of its own: these routes must stay
 // behind the admin JWT.
 func (r *Router) registerAIAdmin(admin *gin.RouterGroup) {
 	ai := admin.Group("/ai")
@@ -31,6 +31,10 @@ func (r *Router) registerAIAdmin(admin *gin.RouterGroup) {
 	ai.GET("/admin/evals/retrieval", r.listAIEvalRuns)
 	ai.POST("/admin/evals/retrieval", r.startAIEvalRun)
 	ai.GET("/admin/evals/retrieval/:run_id", r.getAIEvalRun)
+	ai.GET("/admin/evals/agent/options", r.aiAgentEvalOptions)
+	ai.GET("/admin/evals/agent", r.listAIAgentRuns)
+	ai.POST("/admin/evals/agent", r.startAIAgentRun)
+	ai.GET("/admin/evals/agent/:run_id", r.getAIAgentRun)
 }
 
 func (r *Router) aiEvalOptions(c *gin.Context) {
@@ -58,6 +62,32 @@ func (r *Router) getAIEvalRun(c *gin.Context) {
 		return
 	}
 	r.proxyAIAdmin(c, "/admin/evals/retrieval/"+runID, nil)
+}
+
+func (r *Router) aiAgentEvalOptions(c *gin.Context) {
+	r.proxyAIAdmin(c, "/admin/evals/agent/options", nil)
+}
+
+func (r *Router) listAIAgentRuns(c *gin.Context) {
+	r.proxyAIAdmin(c, "/admin/evals/agent", nil)
+}
+
+func (r *Router) startAIAgentRun(c *gin.Context) {
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	r.proxyAIAdmin(c, "/admin/evals/agent", body)
+}
+
+func (r *Router) getAIAgentRun(c *gin.Context) {
+	runID := c.Param("run_id")
+	if !aiEvalRunID.MatchString(runID) {
+		writeError(c, http.StatusNotFound, "unknown run")
+		return
+	}
+	r.proxyAIAdmin(c, "/admin/evals/agent/"+runID, nil)
 }
 
 func (r *Router) listAIKeys(c *gin.Context) {

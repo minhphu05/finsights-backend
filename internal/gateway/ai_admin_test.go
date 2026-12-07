@@ -63,6 +63,12 @@ func TestAIAdminRoutes(t *testing.T) {
 		{name: "eval run too large", method: http.MethodPost, path: "/api/v1/admin/ai/admin/evals/retrieval", body: strings.Repeat("x", 1<<20+1), token: adminToken, wantStatus: http.StatusBadRequest},
 		{name: "get eval run", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/retrieval/0123456789abcdef0123456789abcdef", token: adminToken, wantStatus: http.StatusOK, wantCall: "GET /admin/evals/retrieval/0123456789abcdef0123456789abcdef "},
 		{name: "bad eval run id", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/retrieval/abc", token: adminToken, wantStatus: http.StatusNotFound},
+		{name: "agent eval without token", method: http.MethodPost, path: "/api/v1/admin/ai/admin/evals/agent", body: `{}`, wantStatus: http.StatusUnauthorized},
+		{name: "agent eval options", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/agent/options", token: adminToken, wantStatus: http.StatusOK, wantCall: "GET /admin/evals/agent/options "},
+		{name: "list agent runs", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/agent", token: adminToken, wantStatus: http.StatusOK, wantCall: "GET /admin/evals/agent "},
+		{name: "start agent run", method: http.MethodPost, path: "/api/v1/admin/ai/admin/evals/agent", body: `{"judge":"x"}`, token: adminToken, wantStatus: http.StatusOK, wantCall: `POST /admin/evals/agent {"judge":"x"}`},
+		{name: "get agent run", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/agent/0123456789abcdef0123456789abcdef", token: adminToken, wantStatus: http.StatusOK, wantCall: "GET /admin/evals/agent/0123456789abcdef0123456789abcdef "},
+		{name: "bad agent run id", method: http.MethodGet, path: "/api/v1/admin/ai/admin/evals/agent/abc", token: adminToken, wantStatus: http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			seen = nil
