@@ -1,6 +1,6 @@
 image:
   registry: ghcr.io/minhphu05/finsights-backend
-  imageTag: sha-c79cbe1439c444c0e9022c812ea7e928039b771b
+  imageTag: sha-c7f1f08817909c1000011beeb0781b3a5daf288b
   pullPolicy: IfNotPresent
   pullSecrets: []
 
