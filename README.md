@@ -80,7 +80,10 @@ Before the first sync, create the Kubernetes Secret `finsights-backend-secrets` 
 | --- | --- | --- |
 | `AUTH_MYSQL_DSN` | auth-service | MySQL Node 2 user `finsights_auth_app`, database `finsights_auth` |
 | `USER_MYSQL_DSN` | user-service | MySQL Node 2 user `finsights_user_app`, database `finsights_user` |
-| `MARKET_MYSQL_DSN` | market-service | MySQL Node 2 user `finsights_market_app`, database `finsights_market` |
+| `MARKET_DATA_MYSQL_DSN` | market-service | MySQL Node 2 user `finsights_market_data_app`, database `finsights_market_data` |
+| `NEWS_MYSQL_DSN` | market-service | MySQL Node 2 user `finsights_news_app`, database `finsights_news` |
+| `FUNDAMENTALS_MYSQL_DSN` | market-service | MySQL Node 2 fundamentals database |
+| `DISCLOSURES_MYSQL_DSN` | market-service | MySQL Node 2 disclosures database |
 | `JWT_SIGNING_KEY` | gateway, auth, user, ai-service | Random value of at least 32 bytes; use the same value for all four |
 | `RABBITMQ_URL` | auth, user | `amqp://admin:<encoded-password>@rabbitmq.finsights-platform.svc.cluster.local:5672/` |
 | `AI_MYSQL_PASSWORD` | ai-service | Node 1 app user `finsights_ai_app` |
@@ -97,7 +100,7 @@ DeepSeek Flash is the default model. OpenAI GPT can be selected with `AI_LLM_BAS
 
 All five published GHCR packages are public, so K3s can pull them without a registry token or Kubernetes image pull Secret.
 
-The frontend repository currently serves mock market/news data and browser-local watchlists; it does not call this API yet. After the internal deployment is healthy, configure the gateway Ingress and Tunnel origin, then point the frontend at the API and allow its origin through `CORS_ALLOWED_ORIGINS`.
+The frontend is hosted on Vercel and is not a K3s workload. Its server-side API client reads `API_BASE_URL`; configure that Vercel environment variable to the gateway endpoint and allow the Vercel origin through `CORS_ALLOWED_ORIGINS` when changing frontend domains.
 
 ## HTTP API (gateway)
 

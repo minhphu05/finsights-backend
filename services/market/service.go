@@ -36,8 +36,10 @@ const stockFrom = `FROM market_securities s
 	LEFT JOIN market_prices_daily p ON p.id=(
 		SELECT p2.id FROM market_prices_daily p2
 		JOIN market_providers provider2 ON provider2.id=p2.provider_id
-		WHERE p2.security_id=s.id AND provider2.code='cophieu68'
-		ORDER BY p2.trading_date DESC LIMIT 1
+		WHERE p2.security_id=s.id AND p2.is_final=1
+		ORDER BY p2.trading_date DESC,
+			CASE provider2.code WHEN 'cophieu68' THEN 0 WHEN 'vietstock' THEN 1 ELSE 2 END,
+			p2.updated_at DESC, p2.id DESC LIMIT 1
 	)
 	LEFT JOIN market_prices_daily previous_price ON previous_price.id=(
 		SELECT p3.id FROM market_prices_daily p3
@@ -111,13 +113,18 @@ func (s *Service) GetStockCandles(ctx context.Context, request *finsightsv1.GetS
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "unsupported candle range")
 	}
-	query := `SELECT UNIX_TIMESTAMP(p.trading_date)*1000,COALESCE(CAST(p.open_vnd AS CHAR),'0'),
-		COALESCE(CAST(p.high_vnd AS CHAR),'0'),COALESCE(CAST(p.low_vnd AS CHAR),'0'),
-		CAST(p.close_vnd AS CHAR),COALESCE(CAST(p.matched_volume AS CHAR),'0')
-		FROM market_prices_daily p JOIN market_securities s ON s.id=p.security_id
-		JOIN market_providers provider ON provider.id=p.provider_id
-		WHERE s.symbol=? AND provider.code='cophieu68'
-		ORDER BY p.trading_date DESC LIMIT ?`
+	query := `SELECT UNIX_TIMESTAMP(trading_date)*1000,COALESCE(CAST(open_vnd AS CHAR),'0'),
+		COALESCE(CAST(high_vnd AS CHAR),'0'),COALESCE(CAST(low_vnd AS CHAR),'0'),
+		CAST(close_vnd AS CHAR),COALESCE(CAST(matched_volume AS CHAR),'0') FROM (
+			SELECT p.trading_date,p.open_vnd,p.high_vnd,p.low_vnd,p.close_vnd,p.matched_volume,
+				ROW_NUMBER() OVER (PARTITION BY p.security_id,p.trading_date ORDER BY
+					CASE provider.code WHEN 'cophieu68' THEN 0 WHEN 'vietstock' THEN 1 ELSE 2 END,
+					p.updated_at DESC,p.id DESC) AS source_rank
+			FROM market_prices_daily p
+			JOIN market_securities s ON s.id=p.security_id
+			JOIN market_providers provider ON provider.id=p.provider_id
+			WHERE s.symbol=? AND p.is_final=1
+		) daily WHERE source_rank=1 ORDER BY trading_date DESC LIMIT ?`
 	rows, err := s.marketDB.QueryContext(ctx, query, symbol, limit)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
