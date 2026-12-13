@@ -74,11 +74,13 @@ func (s *Service) ListStocks(ctx context.Context, request *finsightsv1.ListStock
 	where, args := readModelStockFilters(request)
 	var total uint64
 	if err := s.readModelDB.QueryRowContext(ctx, `SELECT COUNT(*) `+readModelStockFrom+where, args...).Scan(&total); err != nil {
+		slog.ErrorContext(ctx, "market read-model stock count query failed", "error", err)
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
 	limit, offset := pageBounds(request.GetLimit(), request.GetOffset(), 100, 30)
 	rows, err := s.readModelDB.QueryContext(ctx, readModelStockSelect+where+` ORDER BY i.symbol LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
+		slog.ErrorContext(ctx, "market read-model stock list query failed", "error", err)
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
 	defer rows.Close()
@@ -86,11 +88,13 @@ func (s *Service) ListStocks(ctx context.Context, request *finsightsv1.ListStock
 	for rows.Next() {
 		stock, err := scanStock(rows)
 		if err != nil {
+			slog.ErrorContext(ctx, "market read-model stock row scan failed", "error", err)
 			return nil, status.Error(codes.Internal, "could not read stock data")
 		}
 		response.Stocks = append(response.Stocks, stock)
 	}
 	if err := rows.Err(); err != nil {
+		slog.ErrorContext(ctx, "market read-model stock rows failed", "error", err)
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
 	return response, nil
