@@ -218,7 +218,8 @@ func (s *Service) ListIndices(ctx context.Context, _ *finsightsv1.ListIndicesReq
 		COALESCE(CAST(snapshot.change_points AS CHAR),CAST(daily.change_points AS CHAR),'0'),
 		COALESCE(CAST(snapshot.change_percent AS CHAR),CAST(daily.change_percent AS CHAR),'0'),
 		COALESCE(exchange.code,''),COALESCE(CAST(snapshot.total_volume AS CHAR),CAST(daily.total_volume AS CHAR),'0'),
-		COALESCE(UNIX_TIMESTAMP(snapshot.observed_at)*1000,UNIX_TIMESTAMP(daily.trading_date)*1000,0)
+		CAST(COALESCE(ROUND(UNIX_TIMESTAMP(snapshot.observed_at)*1000),
+			UNIX_TIMESTAMP(daily.trading_date)*1000,0) AS SIGNED)
 		FROM market_indices idx LEFT JOIN market_exchanges exchange ON exchange.id=idx.exchange_id
 		LEFT JOIN market_index_snapshots snapshot ON snapshot.index_id=idx.id AND snapshot.observed_at=(
 			SELECT MAX(s2.observed_at) FROM market_index_snapshots s2 WHERE s2.index_id=idx.id)
