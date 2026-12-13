@@ -20,6 +20,8 @@ func main() {
 	defer stop()
 	marketDSN, err := config.Required("MARKET_DATA_MYSQL_DSN")
 	must(err)
+	readModelDSN, err := config.Required("MARKET_MYSQL_DSN")
+	must(err)
 	newsDSN, err := config.Required("NEWS_MYSQL_DSN")
 	must(err)
 	fundamentalsDSN, err := config.Required("FUNDAMENTALS_MYSQL_DSN")
@@ -33,6 +35,9 @@ func main() {
 	marketDB, err := database.Open(ctx, marketDSN, maxOpen, maxIdle)
 	must(err)
 	defer marketDB.Close()
+	readModelDB, err := database.Open(ctx, readModelDSN, maxOpen, maxIdle)
+	must(err)
+	defer readModelDB.Close()
 	newsDB, err := database.Open(ctx, newsDSN, maxOpen, maxIdle)
 	must(err)
 	defer newsDB.Close()
@@ -43,7 +48,7 @@ func main() {
 	must(err)
 	defer disclosuresDB.Close()
 
-	service := market.New(marketDB, newsDB, fundamentalsDB, disclosuresDB)
+	service := market.New(marketDB, readModelDB, newsDB, fundamentalsDB, disclosuresDB)
 	addr := config.String("MARKET_GRPC_ADDR", ":9093")
 	slog.Info("starting market service", "grpc_addr", addr)
 	must(grpcserver.Serve(ctx, addr, nil, func(server *grpc.Server) {

@@ -19,14 +19,22 @@ import (
 type Service struct {
 	finsightsv1.UnimplementedMarketServiceServer
 	marketDB       *sql.DB
+	readModelDB    *sql.DB
 	newsDB         *sql.DB
 	fundamentalsDB *sql.DB
 	disclosuresDB  *sql.DB
 }
 
-func New(marketDB, newsDB, fundamentalsDB, disclosuresDB *sql.DB) *Service {
-	return &Service{marketDB: marketDB, newsDB: newsDB, fundamentalsDB: fundamentalsDB, disclosuresDB: disclosuresDB}
+func New(marketDB, readModelDB, newsDB, fundamentalsDB, disclosuresDB *sql.DB) *Service {
+	return &Service{marketDB: marketDB, readModelDB: readModelDB, newsDB: newsDB, fundamentalsDB: fundamentalsDB, disclosuresDB: disclosuresDB}
 }
+
+const readModelStockFrom = `FROM instruments i LEFT JOIN stock_quotes q ON q.symbol=i.symbol`
+
+const readModelStockSelect = `SELECT i.symbol,i.name,COALESCE(i.short_name,i.name),COALESCE(i.sector,''),i.exchange,
+	COALESCE(CAST(q.price AS CHAR),'0'),COALESCE(CAST(q.change_percent AS CHAR),'0'),
+	COALESCE(CAST(q.volume AS CHAR),'0'),COALESCE(CAST(i.market_cap AS CHAR),''),
+	CAST(COALESCE(ROUND(UNIX_TIMESTAMP(q.quoted_at)*1000),0) AS SIGNED) ` + readModelStockFrom
 
 const stockFrom = `FROM market_securities s
 	JOIN market_exchanges e ON e.id=s.exchange_id
@@ -63,14 +71,13 @@ const stockSelect = `SELECT s.symbol,
 	` + stockFrom
 
 func (s *Service) ListStocks(ctx context.Context, request *finsightsv1.ListStocksRequest) (*finsightsv1.ListStocksResponse, error) {
-	where, args := stockFilters(request)
-	where += ` AND s.trading_status <> 'delisted'`
+	where, args := readModelStockFilters(request)
 	var total uint64
-	if err := s.marketDB.QueryRowContext(ctx, `SELECT COUNT(*) `+stockFrom+where, args...).Scan(&total); err != nil {
+	if err := s.readModelDB.QueryRowContext(ctx, `SELECT COUNT(*) `+readModelStockFrom+where, args...).Scan(&total); err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
 	limit, offset := pageBounds(request.GetLimit(), request.GetOffset(), 100, 30)
-	rows, err := s.marketDB.QueryContext(ctx, stockSelect+where+` ORDER BY s.symbol LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	rows, err := s.readModelDB.QueryContext(ctx, readModelStockSelect+where+` ORDER BY i.symbol LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
@@ -94,7 +101,7 @@ func (s *Service) GetStock(ctx context.Context, request *finsightsv1.GetStockReq
 	if symbol == "" {
 		return nil, status.Error(codes.InvalidArgument, "symbol is required")
 	}
-	stock, err := scanStock(s.marketDB.QueryRowContext(ctx, stockSelect+` WHERE s.symbol=? AND s.trading_status <> 'delisted' LIMIT 1`, symbol))
+	stock, err := scanStock(s.readModelDB.QueryRowContext(ctx, readModelStockSelect+` WHERE i.symbol=? LIMIT 1`, symbol))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "stock not found")
 	}
@@ -113,19 +120,12 @@ func (s *Service) GetStockCandles(ctx context.Context, request *finsightsv1.GetS
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "unsupported candle range")
 	}
-	query := `SELECT UNIX_TIMESTAMP(trading_date)*1000,COALESCE(CAST(open_vnd AS CHAR),'0'),
-		COALESCE(CAST(high_vnd AS CHAR),'0'),COALESCE(CAST(low_vnd AS CHAR),'0'),
-		CAST(close_vnd AS CHAR),COALESCE(CAST(matched_volume AS CHAR),'0') FROM (
-			SELECT p.trading_date,p.open_vnd,p.high_vnd,p.low_vnd,p.close_vnd,p.matched_volume,
-				ROW_NUMBER() OVER (PARTITION BY p.security_id,p.trading_date ORDER BY
-					CASE provider.code WHEN 'cophieu68' THEN 0 WHEN 'vietstock' THEN 1 ELSE 2 END,
-					p.updated_at DESC,p.id DESC) AS source_rank
-			FROM market_prices_daily p
-			JOIN market_securities s ON s.id=p.security_id
-			JOIN market_providers provider ON provider.id=p.provider_id
-			WHERE s.symbol=? AND p.is_final=1
-		) daily WHERE source_rank=1 ORDER BY trading_date DESC LIMIT ?`
-	rows, err := s.marketDB.QueryContext(ctx, query, symbol, limit)
+	query := `SELECT CAST(ROUND(UNIX_TIMESTAMP(candle_at)*1000) AS SIGNED),
+		COALESCE(CAST(open_price AS CHAR),'0'),COALESCE(CAST(high_price AS CHAR),'0'),
+		COALESCE(CAST(low_price AS CHAR),'0'),COALESCE(CAST(close_price AS CHAR),'0'),
+		COALESCE(CAST(volume AS CHAR),'0') FROM stock_candles
+		WHERE symbol=? ORDER BY candle_at DESC LIMIT ?`
+	rows, err := s.readModelDB.QueryContext(ctx, query, symbol, limit)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
@@ -156,12 +156,12 @@ func (s *Service) GetIndexCandles(ctx context.Context, request *finsightsv1.GetI
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "unsupported candle range")
 	}
-	query := `SELECT UNIX_TIMESTAMP(p.trading_date)*1000,COALESCE(CAST(p.open_points AS CHAR),'0'),
-		COALESCE(CAST(p.high_points AS CHAR),'0'),COALESCE(CAST(p.low_points AS CHAR),'0'),
-		CAST(p.close_points AS CHAR),COALESCE(CAST(p.total_volume AS CHAR),'0')
-		FROM market_index_prices_daily p JOIN market_indices i ON i.id=p.index_id
-		WHERE i.code=? ORDER BY p.trading_date DESC LIMIT ?`
-	rows, err := s.marketDB.QueryContext(ctx, query, symbol, limit)
+	query := `SELECT CAST(ROUND(UNIX_TIMESTAMP(candle_at)*1000) AS SIGNED),
+		COALESCE(CAST(open_value AS CHAR),'0'),COALESCE(CAST(high_value AS CHAR),'0'),
+		COALESCE(CAST(low_value AS CHAR),'0'),COALESCE(CAST(close_value AS CHAR),'0'),
+		COALESCE(CAST(volume AS CHAR),'0') FROM market_index_candles
+		WHERE symbol=? ORDER BY candle_at DESC LIMIT ?`
+	rows, err := s.readModelDB.QueryContext(ctx, query, symbol, limit)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
@@ -213,21 +213,12 @@ func candleLimit(value string, requested uint32) (uint32, error) {
 }
 
 func (s *Service) ListIndices(ctx context.Context, _ *finsightsv1.ListIndicesRequest) (*finsightsv1.ListIndicesResponse, error) {
-	query := `SELECT idx.code,idx.name,
-		COALESCE(CAST(snapshot.index_value AS CHAR),CAST(daily.close_points AS CHAR),'0'),
-		COALESCE(CAST(snapshot.change_points AS CHAR),CAST(daily.change_points AS CHAR),'0'),
-		COALESCE(CAST(snapshot.change_percent AS CHAR),CAST(daily.change_percent AS CHAR),'0'),
-		COALESCE(exchange.code,''),COALESCE(CAST(snapshot.total_volume AS CHAR),CAST(daily.total_volume AS CHAR),'0'),
-		CAST(COALESCE(ROUND(UNIX_TIMESTAMP(snapshot.observed_at)*1000),
-			UNIX_TIMESTAMP(daily.trading_date)*1000,0) AS SIGNED)
-		FROM market_indices idx LEFT JOIN market_exchanges exchange ON exchange.id=idx.exchange_id
-		LEFT JOIN market_index_snapshots snapshot ON snapshot.index_id=idx.id AND snapshot.observed_at=(
-			SELECT MAX(s2.observed_at) FROM market_index_snapshots s2 WHERE s2.index_id=idx.id)
-		LEFT JOIN market_index_prices_daily daily ON daily.id=(
-			SELECT d2.id FROM market_index_prices_daily d2 WHERE d2.index_id=idx.id ORDER BY d2.trading_date DESC LIMIT 1)
-		WHERE idx.is_active=1 AND (snapshot.index_value IS NOT NULL OR daily.close_points IS NOT NULL)
-		ORDER BY idx.code`
-	rows, err := s.marketDB.QueryContext(ctx, query)
+	query := `SELECT symbol,name,COALESCE(CAST(value AS CHAR),'0'),
+		COALESCE(CAST(change_value AS CHAR),'0'),COALESCE(CAST(change_percent AS CHAR),'0'),
+		COALESCE(exchange,''),COALESCE(CAST(volume AS CHAR),'0'),
+		CAST(COALESCE(ROUND(UNIX_TIMESTAMP(quoted_at)*1000),0) AS SIGNED)
+		FROM market_indices WHERE value IS NOT NULL ORDER BY symbol`
+	rows, err := s.readModelDB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "market storage is unavailable")
 	}
@@ -251,6 +242,64 @@ func (s *Service) ListNews(ctx context.Context, request *finsightsv1.ListNewsReq
 	if relevance != "" && relevance != "financial" && relevance != "non_financial" && relevance != "needs_review" {
 		return nil, status.Error(codes.InvalidArgument, "relevance must be financial, non_financial, or needs_review")
 	}
+	if relevance == "non_financial" || relevance == "needs_review" {
+		return s.listCanonicalNews(ctx, request)
+	}
+	return s.listReadModelNews(ctx, request)
+}
+
+func (s *Service) listReadModelNews(ctx context.Context, request *finsightsv1.ListNewsRequest) (*finsightsv1.ListNewsResponse, error) {
+	where, args := readModelNewsFilters(request)
+	var total uint64
+	if err := s.readModelDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM news_articles a `+where, args...).Scan(&total); err != nil {
+		slog.ErrorContext(ctx, "projected news count query failed", "error", err)
+		return nil, status.Error(codes.Unavailable, "news storage is unavailable")
+	}
+	limit, offset := pageBounds(request.GetLimit(), request.GetOffset(), 100, 20)
+	if token := strings.TrimSpace(request.GetCursor()); token != "" {
+		cursor, err := decodeNewsCursor(token)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, "cursor is invalid")
+		}
+		clause, cursorArgs := cursor.after()
+		where += ` AND ` + clause
+		args = append(args, cursorArgs...)
+		offset = 0
+	}
+	ids, nextCursor, err := s.readModelNewsPage(ctx, where, args, limit, offset)
+	if err != nil {
+		slog.ErrorContext(ctx, "projected news page query failed", "error", err)
+		return nil, status.Error(codes.Unavailable, "news storage is unavailable")
+	}
+	response := &finsightsv1.ListNewsResponse{Total: total, NextCursor: nextCursor}
+	if len(ids) == 0 {
+		return response, nil
+	}
+	query := readModelArticleSelect + ` ` + readModelArticleFrom +
+		` WHERE a.id IN (?` + strings.Repeat(`,?`, len(ids)-1) + `)
+		GROUP BY a.id ORDER BY a.published_at DESC,a.id DESC`
+	rows, err := s.readModelDB.QueryContext(ctx, query, ids...)
+	if err != nil {
+		slog.ErrorContext(ctx, "projected news list query failed", "error", err)
+		return nil, status.Error(codes.Unavailable, "news storage is unavailable")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		article, err := scanArticle(rows)
+		if err != nil {
+			slog.ErrorContext(ctx, "projected news row scan failed", "error", err)
+			return nil, status.Error(codes.Internal, "could not read news")
+		}
+		response.Articles = append(response.Articles, article)
+	}
+	if err := rows.Err(); err != nil {
+		slog.ErrorContext(ctx, "projected news rows failed", "error", err)
+		return nil, status.Error(codes.Unavailable, "news storage is unavailable")
+	}
+	return response, nil
+}
+
+func (s *Service) listCanonicalNews(ctx context.Context, request *finsightsv1.ListNewsRequest) (*finsightsv1.ListNewsResponse, error) {
 	where, args := newsFilters(request)
 	var total uint64
 	if err := s.newsDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM news_articles a `+where, args...).Scan(&total); err != nil {
@@ -300,6 +349,39 @@ func (s *Service) ListNews(ctx context.Context, request *finsightsv1.ListNewsReq
 		return nil, status.Error(codes.Unavailable, "news storage is unavailable")
 	}
 	return response, nil
+}
+
+func (s *Service) readModelNewsPage(ctx context.Context, where string, args []any, limit, offset uint32) ([]any, string, error) {
+	query := `SELECT a.id,COALESCE(DATE_FORMAT(a.published_at,'%Y-%m-%d %H:%i:%s.%f'),'')
+		FROM news_articles a ` + where + `
+		ORDER BY a.published_at DESC,a.id DESC LIMIT ? OFFSET ?`
+	rows, err := s.readModelDB.QueryContext(ctx, query, append(append([]any{}, args...), limit+1, offset)...)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	var ids []any
+	var last newsCursor
+	var more bool
+	for rows.Next() {
+		var row newsCursor
+		if err := rows.Scan(&row.id, &row.publishedAt); err != nil {
+			return nil, "", err
+		}
+		if len(ids) == int(limit) {
+			more = true
+			break
+		}
+		ids = append(ids, row.id)
+		last = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	if !more {
+		return ids, "", nil
+	}
+	return ids, last.encode(), nil
 }
 
 // newsCursor marks the last article of a page in the list order (published_at DESC, id DESC).
@@ -385,10 +467,8 @@ func (s *Service) GetNews(ctx context.Context, request *finsightsv1.GetNewsReque
 	if slug == "" {
 		return nil, status.Error(codes.InvalidArgument, "article slug is required")
 	}
-	query := articleDetailSelect + ` ` + articleFrom + ` WHERE a.article_status IN ('published','quality_excluded','quality_review') AND
-		(a.slug=? OR CONCAT(pub.code,'-',LOWER(SUBSTRING(SHA2(a.canonical_url,256),1,20)))=?)
-		GROUP BY a.id,pub.code LIMIT 1`
-	article, err := scanArticle(s.newsDB.QueryRowContext(ctx, query, slug, slug))
+	query := readModelArticleSelect + ` ` + readModelArticleFrom + ` WHERE a.slug=? GROUP BY a.id LIMIT 1`
+	article, err := scanArticle(s.readModelDB.QueryRowContext(ctx, query, slug))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "article not found")
 	}
@@ -422,6 +502,15 @@ const articleDetailSelect = `SELECT COALESCE(NULLIF(a.slug,''),CONCAT(pub.code,'
 	ELSE '' END,pub.code,COALESCE(MAX(nq.financial_relevance),'needs_review'),
 	COALESCE(MAX(nq.topic_label),'unclassified'),COALESCE(MAX(nq.publication_decision),'review'),
 	COALESCE(MAX(nq.confidence),0),COALESCE(MAX(nq.reason_code),'not_yet_classified')`
+
+const readModelArticleFrom = `FROM news_articles a
+	LEFT JOIN news_article_symbols nas ON nas.article_id=a.id`
+
+const readModelArticleSelect = `SELECT a.slug,a.title,COALESCE(a.description,''),COALESCE(a.category,'Tin tức'),
+	COALESCE(GROUP_CONCAT(DISTINCT nas.symbol ORDER BY nas.symbol SEPARATOR ','),''),
+	COALESCE(a.image_url,''),COALESCE(a.source_name,''),COALESCE(a.source_url,''),
+	CAST(COALESCE(ROUND(UNIX_TIMESTAMP(a.published_at)*1000),0) AS SIGNED),COALESCE(a.body_markdown,''),
+	'','financial',COALESCE(a.category,'financial_news'),'publish',1.0,'approved_read_model'`
 
 func (s *Service) GetStockFinancials(ctx context.Context, request *finsightsv1.GetStockFinancialsRequest) (*finsightsv1.GetStockFinancialsResponse, error) {
 	symbol := strings.ToUpper(strings.TrimSpace(request.GetSymbol()))
@@ -687,6 +776,25 @@ func stockFilters(request *finsightsv1.ListStocksRequest) (string, []any) {
 	return `WHERE ` + strings.Join(clauses, ` AND `), args
 }
 
+func readModelStockFilters(request *finsightsv1.ListStocksRequest) (string, []any) {
+	clauses := []string{"1=1"}
+	args := []any{}
+	if query := strings.TrimSpace(request.GetQuery()); query != "" {
+		clauses = append(clauses, `(i.symbol LIKE ? OR i.name LIKE ? OR i.short_name LIKE ?)`)
+		like := "%" + query + "%"
+		args = append(args, like, like, like)
+	}
+	if exchange := strings.ToUpper(strings.TrimSpace(request.GetExchange())); exchange != "" {
+		clauses = append(clauses, `i.exchange=?`)
+		args = append(args, exchange)
+	}
+	if sector := strings.TrimSpace(request.GetSector()); sector != "" {
+		clauses = append(clauses, `i.sector=?`)
+		args = append(args, sector)
+	}
+	return `WHERE ` + strings.Join(clauses, ` AND `), args
+}
+
 func newsFilters(request *finsightsv1.ListNewsRequest) (string, []any) {
 	clauses := []string{"a.article_status='published'", "(a.published_at IS NULL OR a.published_at<=UTC_TIMESTAMP(3))"}
 	args := []any{}
@@ -737,6 +845,28 @@ func newsFilters(request *finsightsv1.ListNewsRequest) (string, []any) {
 		clauses = append(clauses, `(a.title LIKE ? OR a.summary LIKE ? OR a.excerpt LIKE ?)`)
 		like := "%" + query + "%"
 		args = append(args, like, like, like)
+	}
+	return `WHERE ` + strings.Join(clauses, ` AND `), args
+}
+
+func readModelNewsFilters(request *finsightsv1.ListNewsRequest) (string, []any) {
+	clauses := []string{"(a.published_at IS NULL OR a.published_at<=UTC_TIMESTAMP(3))"}
+	args := []any{}
+	if symbol := strings.ToUpper(strings.TrimSpace(request.GetSymbol())); symbol != "" {
+		clauses = append(clauses, `EXISTS (
+			SELECT 1 FROM news_article_symbols nas_filter
+			WHERE nas_filter.article_id=a.id AND nas_filter.symbol=?
+		)`)
+		args = append(args, symbol)
+	}
+	if category := strings.TrimSpace(request.GetCategory()); category != "" {
+		clauses = append(clauses, `a.category=?`)
+		args = append(args, category)
+	}
+	if query := strings.TrimSpace(request.GetQuery()); query != "" {
+		clauses = append(clauses, `(a.title LIKE ? OR a.description LIKE ?)`)
+		like := "%" + query + "%"
+		args = append(args, like, like)
 	}
 	return `WHERE ` + strings.Join(clauses, ` AND `), args
 }

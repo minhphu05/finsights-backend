@@ -129,6 +129,8 @@ services:
       - name: MARKET_GRPC_ADDR
         value: ":9093"
     secretEnv:
+      - name: MARKET_MYSQL_DSN
+        key: MARKET_MYSQL_DSN
       - name: MARKET_DATA_MYSQL_DSN
         key: MARKET_DATA_MYSQL_DSN
       - name: NEWS_MYSQL_DSN
