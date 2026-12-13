@@ -29,7 +29,7 @@ func New(marketDB, readModelDB, newsDB, fundamentalsDB, disclosuresDB *sql.DB) *
 	return &Service{marketDB: marketDB, readModelDB: readModelDB, newsDB: newsDB, fundamentalsDB: fundamentalsDB, disclosuresDB: disclosuresDB}
 }
 
-const readModelStockFrom = `FROM instruments i LEFT JOIN stock_quotes q ON q.symbol=i.symbol`
+const readModelStockFrom = `FROM instruments i LEFT JOIN stock_quotes q ON q.symbol=i.symbol `
 
 const readModelStockSelect = `SELECT i.symbol,i.name,COALESCE(i.short_name,i.name),COALESCE(i.sector,''),i.exchange,
 	COALESCE(CAST(q.price AS CHAR),'0'),COALESCE(CAST(q.change_percent AS CHAR),'0'),
