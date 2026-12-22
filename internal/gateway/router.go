@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -31,15 +32,18 @@ type Router struct {
 	issuer        string
 	aiHTTPBaseURL string
 	aiHTTPClient  *http.Client
-	api           *gin.Engine
+	// No client timeout, it would cut a stream: streamAI bounds it by context.
+	aiStreamClient *http.Client
+	api            *gin.Engine
 }
 
 func New(clients Clients, jwtKey []byte, issuer string, allowedOrigins []string, aiHTTPBaseURL string) *Router {
 	gin.SetMode(gin.ReleaseMode)
 	router := &Router{
 		clients: clients, jwtKey: jwtKey, issuer: issuer, api: gin.New(),
-		aiHTTPBaseURL: strings.TrimRight(aiHTTPBaseURL, "/"),
-		aiHTTPClient:  &http.Client{Timeout: 75 * time.Second},
+		aiHTTPBaseURL:  strings.TrimRight(aiHTTPBaseURL, "/"),
+		aiHTTPClient:   &http.Client{Timeout: 75 * time.Second},
+		aiStreamClient: &http.Client{},
 	}
 	router.api.Use(gin.Recovery())
 	router.api.Use(corsMiddleware(allowedOrigins))
@@ -72,6 +76,7 @@ func New(clients Clients, jwtKey []byte, issuer string, allowedOrigins []string,
 	v1.GET("/news/:slug", router.getNews)
 	ai := v1.Group("/ai", router.requireJWT())
 	ai.POST("/chat", router.askAI)
+	ai.POST("/chat/stream", router.streamAI)
 	ai.GET("/sessions", router.listAISessions)
 	ai.GET("/sessions/:session_id/messages", router.getAISessionMessages)
 	ai.DELETE("/sessions/:session_id", router.deleteAISession)
@@ -429,59 +434,73 @@ func (r *Router) removeWatchlist(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-func (r *Router) askAI(c *gin.Context) {
+const aiStreamTimeout = 3 * time.Minute
+
+// prepareAIChat validates a chat request and creates the session of a first message.
+// When it reports false the response has already been written.
+func (r *Router) prepareAIChat(c *gin.Context) (message, sessionID, userID string, ok bool) {
 	var body struct {
 		Message   string `json:"message" binding:"required"`
 		SessionID string `json:"session_id"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, "message is required")
-		return
+		return "", "", "", false
 	}
 	body.Message = strings.TrimSpace(body.Message)
 	if body.Message == "" || utf8.RuneCountInString(body.Message) > 2000 {
 		writeError(c, http.StatusBadRequest, "message must contain 1 to 2000 characters")
-		return
+		return "", "", "", false
 	}
-	identity, ok := r.userIdentity(c)
-	if !ok {
+	identity, found := r.userIdentity(c)
+	if !found {
 		writeError(c, http.StatusUnauthorized, "user identity is required")
-		return
+		return "", "", "", false
 	}
 	if r.aiHTTPBaseURL == "" {
 		writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
-		return
+		return "", "", "", false
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 70*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
-	sessionID := strings.TrimSpace(body.SessionID)
+	sessionID = strings.TrimSpace(body.SessionID)
 	if sessionID == "" {
 		createStatus, contentType, createBody, err := r.doAIRequest(
 			ctx, http.MethodPost, "/sessions", nil, identity.AccountID,
 		)
 		if err != nil {
 			writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
-			return
+			return "", "", "", false
 		}
 		if createStatus < 200 || createStatus >= 300 {
 			if contentType == "" {
 				contentType = "application/json"
 			}
 			c.Data(createStatus, contentType, createBody)
-			return
+			return "", "", "", false
 		}
 		var session struct {
 			SessionUID string `json:"session_uid"`
 		}
 		if err := json.Unmarshal(createBody, &session); err != nil || session.SessionUID == "" {
 			writeError(c, http.StatusBadGateway, "AI service returned an invalid session")
-			return
+			return "", "", "", false
 		}
 		sessionID = session.SessionUID
 	}
+	return body.Message, sessionID, identity.AccountID, true
+}
+
+func (r *Router) askAI(c *gin.Context) {
+	message, sessionID, userID, ok := r.prepareAIChat(c)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 70*time.Second)
+	defer cancel()
 	requestBody, err := json.Marshal(struct {
 		Question string `json:"question"`
-	}{Question: body.Message})
+	}{Question: message})
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "could not encode AI request")
 		return
@@ -491,7 +510,7 @@ func (r *Router) askAI(c *gin.Context) {
 		http.MethodPost,
 		"/sessions/"+url.PathEscape(sessionID)+"/messages?profile=deepseek",
 		requestBody,
-		identity.AccountID,
+		userID,
 	)
 	if err != nil {
 		writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
@@ -529,6 +548,66 @@ func (r *Router) askAI(c *gin.Context) {
 		"unsupported":   result.Unsupported,
 		"charts":        result.Charts,
 	})
+}
+
+// streamAI relays the AI service's progress events. The first event, `session`, carries the
+// session id so the client keeps it even when the turn fails.
+func (r *Router) streamAI(c *gin.Context) {
+	message, sessionID, userID, ok := r.prepareAIChat(c)
+	if !ok {
+		return
+	}
+	requestBody, err := json.Marshal(struct {
+		Question string `json:"question"`
+	}{Question: message})
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "could not encode AI request")
+		return
+	}
+	// Longer than history compaction plus the agent run. Leaving cancels the turn.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), aiStreamTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		r.aiHTTPBaseURL+"/sessions/"+url.PathEscape(sessionID)+"/messages/stream?profile=deepseek",
+		bytes.NewReader(requestBody))
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "could not create AI request")
+		return
+	}
+	request.Header.Set("X-User-Id", userID)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := r.aiStreamClient.Do(request)
+	if err != nil {
+		writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		c.DataFromReader(response.StatusCode, response.ContentLength, response.Header.Get("Content-Type"), response.Body, nil)
+		return
+	}
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache, no-transform")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+	session, _ := json.Marshal(gin.H{"session_id": sessionID})
+	if _, err := fmt.Fprintf(c.Writer, "event: session\ndata: %s\n\n", session); err != nil {
+		return
+	}
+	c.Writer.Flush()
+	buffer := make([]byte, 4096)
+	for {
+		n, readErr := response.Body.Read(buffer)
+		if n > 0 {
+			if _, err := c.Writer.Write(buffer[:n]); err != nil {
+				return
+			}
+			c.Writer.Flush()
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func (r *Router) doAIRequest(ctx context.Context, method, path string, body []byte, userID string) (int, string, []byte, error) {

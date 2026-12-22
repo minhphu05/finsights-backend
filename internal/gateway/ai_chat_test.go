@@ -53,3 +53,36 @@ func TestAIChatRoutesMatchAIService(t *testing.T) {
 		})
 	}
 }
+
+func TestAIChatStreamRelaysEvents(t *testing.T) {
+	key := []byte("01234567890123456789012345678901")
+	token, _, err := security.Sign(key, "finsights-auth", "user-1", "user@example.com", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := "event: tool_start\ndata: {\"name\":\"x\"}\n\nevent: answer\ndata: {\"answer\":\"ok\"}\n\n"
+	aiService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/sessions" {
+			_, _ = w.Write([]byte(`{"session_uid":"s-1"}`))
+			return
+		}
+		if request.URL.Path != "/sessions/s-1/messages/stream" || request.Header.Get("X-User-Id") != "user-1" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(events))
+	}))
+	defer aiService.Close()
+	router := New(Clients{}, key, "finsights-auth", nil, aiService.URL)
+
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/ai/chat/stream", strings.NewReader(`{"message":"hello"}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	router.Handler().ServeHTTP(response, request)
+
+	want := "event: session\ndata: {\"session_id\":\"s-1\"}\n\n" + events
+	if response.Code != http.StatusOK || response.Body.String() != want {
+		t.Fatalf("status = %d; body=%q", response.Code, response.Body.String())
+	}
+}
