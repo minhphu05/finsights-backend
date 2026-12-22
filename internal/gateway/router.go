@@ -510,6 +510,7 @@ func (r *Router) askAI(c *gin.Context) {
 		ToolCalls   any      `json:"tool_calls"`
 		Verified    bool     `json:"verified"`
 		Unsupported []string `json:"unsupported"`
+		Charts      any      `json:"charts"`
 	}
 	if err := json.Unmarshal(responseBody, &result); err != nil || strings.TrimSpace(result.Answer) == "" {
 		writeError(c, http.StatusBadGateway, "AI service returned an invalid response")
@@ -526,6 +527,7 @@ func (r *Router) askAI(c *gin.Context) {
 		"tool_calls":    result.ToolCalls,
 		"verified":      result.Verified,
 		"unsupported":   result.Unsupported,
+		"charts":        result.Charts,
 	})
 }
 

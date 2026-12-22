@@ -21,7 +21,7 @@ func TestAIChatRoutesMatchAIService(t *testing.T) {
 	aiService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		seen = append(seen, request.Method+" "+request.URL.RequestURI())
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"session_uid":"s-1","answer":"ok"}`))
+		_, _ = w.Write([]byte(`{"session_uid":"s-1","answer":"ok","charts":[{"type":"line","title":"VNINDEX"}]}`))
 	}))
 	defer aiService.Close()
 	router := New(Clients{}, key, "finsights-auth", nil, aiService.URL)
@@ -45,6 +45,10 @@ func TestAIChatRoutesMatchAIService(t *testing.T) {
 			}
 			if got := strings.Join(seen, "; "); got != test.wantCalls {
 				t.Fatalf("AI service calls = %q, want %q", got, test.wantCalls)
+			}
+			// The chat route rebuilds the response field by field: charts must survive it.
+			if test.name == "new chat" && !strings.Contains(response.Body.String(), `"title":"VNINDEX"`) {
+				t.Fatalf("charts were dropped; body=%s", response.Body.String())
 			}
 		})
 	}
