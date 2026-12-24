@@ -10,16 +10,24 @@ import (
 	"github.com/minhphu05/finsights-backend/internal/security"
 )
 
+// uuid5(NAMESPACE_URL, "finsights:account:123"), computed with Python's uuid module.
+const account123UUID = "fc70d972-1cf3-5d4f-a18d-b812174bd5f2"
+
 // The AI service serves its session routes at the root, without a /v1 prefix.
 func TestAIChatRoutesMatchAIService(t *testing.T) {
 	key := []byte("01234567890123456789012345678901")
-	token, _, err := security.Sign(key, "finsights-auth", "user-1", "user@example.com", time.Minute)
+	token, _, err := security.Sign(key, "finsights-auth", "123", "user@example.com", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var seen []string
 	aiService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		seen = append(seen, request.Method+" "+request.URL.RequestURI())
+		// Like the AI service, refuse anything but the account's UUID.
+		if request.Header.Get("X-User-Id") != account123UUID {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"session_uid":"s-1","answer":"ok","charts":[{"type":"line","title":"VNINDEX"}]}`))
 	}))
@@ -56,17 +64,21 @@ func TestAIChatRoutesMatchAIService(t *testing.T) {
 
 func TestAIChatStreamRelaysEvents(t *testing.T) {
 	key := []byte("01234567890123456789012345678901")
-	token, _, err := security.Sign(key, "finsights-auth", "user-1", "user@example.com", time.Minute)
+	token, _, err := security.Sign(key, "finsights-auth", "123", "user@example.com", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	events := "event: tool_start\ndata: {\"name\":\"x\"}\n\nevent: answer\ndata: {\"answer\":\"ok\"}\n\n"
 	aiService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("X-User-Id") != account123UUID {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if request.URL.Path == "/sessions" {
 			_, _ = w.Write([]byte(`{"session_uid":"s-1"}`))
 			return
 		}
-		if request.URL.Path != "/sessions/s-1/messages/stream" || request.Header.Get("X-User-Id") != "user-1" {
+		if request.URL.Path != "/sessions/s-1/messages/stream" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
