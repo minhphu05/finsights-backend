@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -434,6 +435,19 @@ func (r *Router) removeWatchlist(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// aiUserNamespace is the RFC 9562 URL namespace. Changing it, or the name hashed in
+// aiUserID, disconnects every user from their stored chat history.
+var aiUserNamespace = [16]byte{0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+
+// aiUserID maps a numeric account id to a stable UUIDv5: the AI service only accepts UUIDs.
+func aiUserID(accountID string) string {
+	sum := sha1.Sum(append(aiUserNamespace[:], "finsights:account:"+accountID...))
+	id := sum[:16]
+	id[6] = id[6]&0x0f | 0x50 // version 5
+	id[8] = id[8]&0x3f | 0x80 // RFC 9562 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
 const aiStreamTimeout = 3 * time.Minute
 
 // prepareAIChat validates a chat request and creates the session of a first message.
@@ -461,12 +475,13 @@ func (r *Router) prepareAIChat(c *gin.Context) (message, sessionID, userID strin
 		writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
 		return "", "", "", false
 	}
+	userID = aiUserID(identity.AccountID)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	sessionID = strings.TrimSpace(body.SessionID)
 	if sessionID == "" {
 		createStatus, contentType, createBody, err := r.doAIRequest(
-			ctx, http.MethodPost, "/sessions", nil, identity.AccountID,
+			ctx, http.MethodPost, "/sessions", nil, userID,
 		)
 		if err != nil {
 			writeError(c, http.StatusServiceUnavailable, "AI service is unavailable")
@@ -488,7 +503,7 @@ func (r *Router) prepareAIChat(c *gin.Context) (message, sessionID, userID strin
 		}
 		sessionID = session.SessionUID
 	}
-	return body.Message, sessionID, identity.AccountID, true
+	return body.Message, sessionID, userID, true
 }
 
 func (r *Router) askAI(c *gin.Context) {
@@ -676,7 +691,7 @@ func (r *Router) proxyAIHistory(c *gin.Context, method, path string) {
 		writeError(c, http.StatusUnauthorized, "user identity is required")
 		return
 	}
-	request.Header.Set("X-User-Id", identity.AccountID)
+	request.Header.Set("X-User-Id", aiUserID(identity.AccountID))
 	response, err := r.aiHTTPClient.Do(request)
 	if err != nil {
 		writeError(c, http.StatusServiceUnavailable, "AI history service is unavailable")
